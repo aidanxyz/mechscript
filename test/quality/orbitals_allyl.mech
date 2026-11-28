@@ -1,0 +1,9 @@
+mechanism "Allyl cation: conjugated p orbitals"
+
+[CH2:1]=[CH:2][CH2+:3] + [Cl-:4]
+  orbital 1-2 pi
+  orbital 3 p empty
+  orbital 4 lp
+  lp 4 -> 3
+--> 
+[CH2:1]=[CH:2][CH2:3][Cl:4]

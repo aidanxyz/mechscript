@@ -105,3 +105,17 @@ test('orientation lines and row breaks', () => {
   assert.match(parse('[OH-:1]\n  face 1 sideways').errors[0].message, /orientation lines are/);
   assert.match(parse('face 1 up').errors[0].message, /must come after a line of species/);
 });
+
+test('orbital lines', () => {
+  const d = parse('[OH-:1] + [CH3:2][Br:3]\n  orbital 1 lp\n  orbital 2-3 sigma* large\n  orbital 2 p empty inverted\n  orbital 2-3 σ*');
+  assert.deepEqual(d.errors, []);
+  assert.deepEqual(d.states[0].orbitals.map((o) => [o.type, o.atoms, !!o.empty, !!o.inverted, o.size]),
+    [['lp', [1], false, false, undefined], ['sigma*', [2, 3], false, false, 'large'], ['p', [2], true, true, undefined], ['sigma*', [2, 3], false, false, undefined]]);
+  assert.match(parse('[OH-:1]\n  orbital 7 p').errors[0].message, /orbital names atom 7, which does not exist/);
+  assert.match(parse('[OH-:1]\n  orbital 1 d').errors[0].message, /orbital lines are/);
+  assert.match(parse('[OH-:1]\n  orbital 1 p fuzzy').errors[0].message, /unknown orbital option "fuzzy"/);
+  assert.match(parse('[OH-:1]\n  orbital 1 sigma*').errors[0].message, /belongs to a bond/);
+  assert.match(parse('[CH3:1][Br:2]\n  orbital 1-2 p').errors[0].message, /sits on one atom/);
+  assert.match(parse('[OH-:1]\n  orbital 1 lp empty').errors[0].message, /never empty/);
+  assert.match(parse('orbital 1 p').errors[0].message, /must come after a line of species/);
+});

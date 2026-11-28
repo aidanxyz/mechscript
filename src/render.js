@@ -8,6 +8,7 @@ const DEFAULTS = {
   fontSize: 15,
   maxWidth: 960,
   arrowColor: '#d0342c',
+  orbitalColor: '#3b7dd8', // shaded phase of orbital lobes
   color: 'currentColor',
   background: null, // e.g. '#fff' for PNG export
   showTitle: true,
@@ -160,7 +161,17 @@ export function render(doc, options = {}) {
       if (lay.type === 'flip') cur.flip = true; else cur.face = { map: lay.atom, dir: lay.dir };
       layoutOf.set(k, cur);
     }
-    const oState = { ...o, _facing: facing, _layout: layoutOf };
+    // orbital lines ("orbital 3 p"), per species, with map numbers turned into atom indices
+    const orbitalsOf = new Map();
+    for (const orb of st.orbitals || []) {
+      const k = st.species.findIndex((sp) => sp.mol && sp.mol.atoms.some((a) => a.map === orb.atoms[0]));
+      if (k < 0) continue;
+      const idx = orb.atoms.map((n) => st.species[k].mol.atoms.findIndex((a) => a.map === n));
+      if (idx.some((i) => i < 0)) continue;
+      if (!orbitalsOf.has(k)) orbitalsOf.set(k, []);
+      orbitalsOf.get(k).push({ ...orb, idx });
+    }
+    const oState = { ...o, _facing: facing, _layout: layoutOf, _orbitals: orbitalsOf };
     st.species.forEach((sp, k) => {
       sp.geo = sp.mol ? speciesGeometry(sp.mol, oState, lpSources.get(si), si, k, refs) : errorGeometry(sp, o);
     });
@@ -454,6 +465,185 @@ function speciesGeometry(mol, o, lpSourceMap, si, k, refs = []) {
     return best.t;
   };
 
+  // ---- orbitals ----
+  // Lobes: {i, c, dir, len, r, shaded, target} in species coordinates. Shading shows the phase; `target` lobes
+  // are where an arrow pointing at the atom ends (a vacant p, the big lobe of a sigma*).
+  const orbitals = (o._orbitals && o._orbitals.get(k)) || [];
+  const lpLobe = atoms.map((a, i) => orbitals.find((orb) => orb.type === 'lp' && orb.idx[0] === i));
+  const lobeSize = (orb) => (orb.size === 'small' ? 0.7 : orb.size === 'large' ? 1.3 : 1);
+  // how far a lobe pointing along `dir` must start from the atom centre to clear the atom's label
+  const labelReach = (i, dir) => {
+    const lab = labels[i];
+    if (!lab) return 0;
+    const towardH = atoms[i].hCount && ((dir.x > 0.3 && lab.hSide === 'right') || (dir.x < -0.3 && lab.hSide === 'left'));
+    const hw = lab.symW / 2 + (towardH ? lab.hW : 0) + 2.5;
+    const hh = fs * 0.42 + 1;
+    const tx = Math.abs(dir.x) > 1e-6 ? hw / Math.abs(dir.x) : Infinity;
+    const ty = Math.abs(dir.y) > 1e-6 ? hh / Math.abs(dir.y) : Infinity;
+    return Math.min(tx, ty);
+  };
+  const makeLobe = (i, dir, len, r, shaded, target = false) => {
+    const off = labelReach(i, dir);
+    return { i, c: V.add(P[i], V.mul(dir, off)), dir, len, r, shaded, target };
+  };
+  // narrowest angular gap (radians) between direction t and the bonds / H label of atom i
+  // (lobes start outside the label, so only bonds count)
+  const bondDirs = atoms.map((a, i) => neighbors[i].map((j) => Math.atan2(P[j].y - P[i].y, P[j].x - P[i].x)));
+  const gapAt = (i, t) => (bondDirs[i].length ? Math.min(...bondDirs[i].map((q) => angDist(q, t))) : Math.PI);
+  // a lobe's angular half-width seen from its atom; narrow it (never below half) to fit between bonds
+  // angular half-width of a lobe seen from its nucleus, from its outline (the very tip of the neck excluded)
+  // (plus 2.5 px of clearance to a bond along the edge; the 8 px next to the nucleus may touch its own bonds)
+  const halfAngle = (len, r) => {
+    let m = 0;
+    for (const p of lobeOutline({ c: { x: 0, y: 0 }, dir: { x: 1, y: 0 }, len, r })) {
+      const d = Math.hypot(p.x, p.y);
+      if (d > 8) m = Math.max(m, Math.atan2(Math.abs(p.y), p.x) + Math.asin(Math.min(1, 2.5 / d)));
+    }
+    return m;
+  };
+  const fitWidth = (len, r, gap) => {
+    if (halfAngle(len, r) <= gap) return r;
+    let lo = r * 0.5; let hi = r;
+    for (let it = 0; it < 12; it++) { const mid = (lo + hi) / 2; if (halfAngle(len, mid) <= gap) lo = mid; else hi = mid; }
+    return lo;
+  };
+  const fixedLobes = [];
+  // p orbitals stand perpendicular to the page and are drawn as a pair of lobes, upright when the bonds
+  // allow; otherwise all the p orbitals of the molecule tilt together (they stay parallel) into free space.
+  const pAtoms = [];
+  for (const orb of orbitals) {
+    if (orb.type === 'p') pAtoms.push({ i: orb.idx[0], orb });
+    else if (orb.type === 'pi') for (const i of orb.idx) pAtoms.push({ i, orb });
+  }
+  if (pAtoms.length) {
+    // what a lobe must keep clear of: every drawn bond line (both lines of a double bond, whichever side the
+    // second one ends up on) and the other atoms' labels
+    const segs = [];
+    for (const b of bonds) {
+      const pa = P[b.a]; const pb = P[b.b];
+      const dir = V.norm(V.sub(pb, pa)); const nrm = V.perp(dir);
+      const A = V.add(pa, V.mul(dir, labels[b.a] ? labels[b.a].r : 0));
+      const B = V.sub(pb, V.mul(dir, labels[b.b] ? labels[b.b].r : 0));
+      const atomsAB = [b.a, b.b];
+      if (b.order === 2) {
+        // the lines exactly as drawn (see svgFn)
+        const side = doubleBondSide(mol, b, P, neighbors, labels);
+        if (side === 0) for (const d of [2.6, -2.6]) segs.push({ a: V.add(A, V.mul(nrm, d)), b: V.add(B, V.mul(nrm, d)), atoms: atomsAB });
+        else {
+          segs.push({ a: A, b: B, atoms: atomsAB });
+          const off = V.mul(nrm, 5.5 * side); const sh = L * 0.14;
+          segs.push({ a: V.add(V.add(A, off), V.mul(dir, labels[b.a] ? 0 : sh)), b: V.sub(V.add(B, off), V.mul(dir, labels[b.b] ? 0 : sh)), atoms: atomsAB });
+        }
+      } else {
+        segs.push({ a: A, b: B, atoms: atomsAB });
+        if (b.order === 3) for (const d of [4, -4]) segs.push({ a: V.add(A, V.mul(nrm, d)), b: V.add(B, V.mul(nrm, d)), atoms: atomsAB });
+      }
+    }
+    const distSeg = (p, a, b) => {
+      const ab = V.sub(b, a); const l2 = V.dot(ab, ab) || 1;
+      const t = Math.max(0, Math.min(1, V.dot(V.sub(p, a), ab) / l2));
+      return V.len(V.sub(p, V.lerp(a, b, t)));
+    };
+    const pLobesAt = (t) => {
+      const up = V.fromAngle(t); const down = V.mul(up, -1);
+      const out = [];
+      for (const { i, orb } of pAtoms) {
+        const sc = lobeSize(orb);
+        const len = L * 0.42 * sc;
+        const r = fitWidth(len, L * 0.2 * sc, Math.min(gapAt(i, t), gapAt(i, t + Math.PI)));
+        out.push(makeLobe(i, up, len, r, !orb.empty && !orb.inverted, true));
+        out.push(makeLobe(i, down, len, r, !orb.empty && !!orb.inverted, true));
+      }
+      return out;
+    };
+    // closest approach (px, capped) of the lobes to the drawing; the narrow end may touch its own atom's bonds
+    const inPoly = (p, poly) => {
+      let inside = false;
+      for (let a = 0, b = poly.length - 1; a < poly.length; b = a++) {
+        if ((poly[a].y > p.y) !== (poly[b].y > p.y) && p.x < ((poly[b].x - poly[a].x) * (p.y - poly[a].y)) / (poly[b].y - poly[a].y) + poly[a].x) inside = !inside;
+      }
+      return inside;
+    };
+    const clearOf = (lbs) => {
+      let d = 2.5; // enough room; past this, staying upright matters more
+      for (const lb of lbs) {
+        const poly = lobeOutline(lb);
+        // a bond running through the lobe (away from the lobe's own nucleus) is the worst case
+        for (const sg of segs) {
+          const n = Math.ceil(V.len(V.sub(sg.b, sg.a)) / 2);
+          for (let q = 0; q <= n; q++) {
+            const p = V.lerp(sg.a, sg.b, q / n);
+            if (V.len(V.sub(p, P[lb.i])) < 7 || V.len(V.sub(p, lb.c)) < 5) continue;
+            if (inPoly(p, poly)) return 0;
+          }
+        }
+        // lobes of neighbouring atoms (e.g. both ends of a vertical C=O) must not run into each other
+        for (const o2 of lbs) {
+          if (o2.i === lb.i) continue;
+          const poly2 = lobeOutline(o2);
+          for (const p of poly) { if (inPoly(p, poly2)) return 0; for (let q = 1; q < poly2.length; q++) d = Math.min(d, distSeg(p, poly2[q - 1], poly2[q])); }
+        }
+        for (const p of poly) {
+          // the narrow end sits on the atom and may touch the atom's own bond lines there
+          const nearNeck = V.len(V.sub(p, lb.c)) < 5 || V.len(V.sub(p, P[lb.i])) < 8;
+          for (const sg of segs) if (!(nearNeck && sg.atoms.includes(lb.i))) d = Math.min(d, distSeg(p, sg.a, sg.b));
+          atoms.forEach((a, j) => {
+            const lab = labels[j];
+            if (!lab || j === lb.i) return;
+            d = Math.min(d, Math.max(0, Math.abs(p.x - P[j].x) - lab.symW / 2 - (a.hCount ? lab.hW : 0), Math.abs(p.y - P[j].y) - fs * 0.42));
+          });
+        }
+      }
+      return d;
+    };
+    // preferred axis: perpendicular to the line of the p-orbital atoms (the pi system's long direction:
+    // a C=O, a zigzag diene); upright for a single atom or a compact cluster
+    const pIdx = [...new Set(pAtoms.map((x) => x.i))];
+    let base = -Math.PI / 2;
+    if (pIdx.length >= 2) {
+      const cx = pIdx.reduce((a, i) => a + P[i].x, 0) / pIdx.length;
+      const cy = pIdx.reduce((a, i) => a + P[i].y, 0) / pIdx.length;
+      let sxx = 0; let syy = 0; let sxy = 0;
+      for (const i of pIdx) { const dx = P[i].x - cx; const dy = P[i].y - cy; sxx += dx * dx; syy += dy * dy; sxy += dx * dy; }
+      const spread = Math.hypot(sxx - syy, 2 * sxy) / (sxx + syy || 1); // 1 = on a line, 0 = round
+      if (spread > 0.5) {
+        base = Math.atan2(2 * sxy, sxx - syy) / 2 + Math.PI / 2;
+        // of the two directions along that axis, call the one pointing up the "up" lobe
+        if (Math.sin(base) > 0 || (Math.abs(Math.sin(base)) < 1e-6 && Math.cos(base) < 0)) base += Math.PI;
+        if (angDist(base, -Math.PI / 2) < 0.27) base = -Math.PI / 2; // nearly upright: upright, like its neighbours
+      }
+    }
+    let best = null;
+    for (let n = 0; n <= 18; n++) {
+      for (const sgn of n ? [1, -1] : [1]) {
+        const tilt = sgn * n * (Math.PI / 36); // 5 degree steps up to 90
+        const t = base + tilt; // screen angle of the "up" lobe
+        const lbs = pLobesAt(t);
+        const width = Math.min(...lbs.map((lb) => lb.r / (L * 0.2 * lobeSize(pAtoms[0].orb))));
+        // keep clear first, keep full width second, stay upright third
+        const clear = clearOf(lbs);
+        const score = (clear < 0.5 ? -100 : 0) + clear * 10 + width * 8 - Math.abs(tilt) * 6;
+        if (!best || score > best.score + 1e-9) best = { score, lbs };
+      }
+    }
+    fixedLobes.push(...best.lbs);
+  }
+  for (const orb of orbitals) {
+    if (orb.type !== 'sigma*') continue;
+    // antibonding: a large lobe behind the first atom (where a nucleophile attacks), a small one of opposite
+    // phase behind the second
+    const [i, j] = orb.idx;
+    const sc = lobeSize(orb);
+    const d = V.norm(V.sub(P[i], P[j]));
+    const td = Math.atan2(d.y, d.x);
+    const otherBonds = (a, b) => bondDirs[a].filter((q) => angDist(q, Math.atan2(P[b].y - P[a].y, P[b].x - P[a].x)) > 1e-3);
+    const gapOf = (a, t, b) => { const occ = otherBonds(a, b); return occ.length ? Math.min(...occ.map((q) => angDist(q, t))) : Math.PI; };
+    fixedLobes.push(makeLobe(i, d, L * 0.5 * sc, fitWidth(L * 0.5 * sc, L * 0.22 * sc, gapOf(i, td, j)), !orb.empty && !orb.inverted, true));
+    fixedLobes.push(makeLobe(j, V.mul(d, -1), L * 0.26 * sc, fitWidth(L * 0.26 * sc, L * 0.12 * sc, gapOf(j, td + Math.PI, i)), !orb.empty && !!orb.inverted));
+  }
+  // charges, lone pairs and radicals keep out of the lobes' directions
+  for (const lb of fixedLobes) occupied[lb.i].push(Math.atan2(lb.dir.y, lb.dir.x));
+
   // ---- charges ----
   const labelCornerPos = (i, t) => {
     const a = atoms[i]; const lab = labels[i];
@@ -520,7 +710,8 @@ function speciesGeometry(mol, o, lpSourceMap, si, k, refs = []) {
   // finalizeDots() then places any remaining lone pairs (showLonePairs: 'all') and radicals.
   const lpDots = []; // {i, center, dir, kind}
   const claimed = atoms.map(() => ({ lp: 0, rad: 0 }));
-  const dotBase = (i) => (labels[i] ? labels[i].r + 4 : L * 0.28);
+  const lpLobeR = (i) => L * 0.2 * lobeSize(lpLobe[i]);
+  const dotBase = (i) => (labels[i] ? labels[i].r + 4 : L * 0.28) + (lpLobe[i] ? L * 0.32 * lobeSize(lpLobe[i]) : 0);
   const placeDot = (i, kind, prefer) => {
     const t = freeDir(i, prefer);
     occupied[i].push(t);
@@ -553,8 +744,8 @@ function speciesGeometry(mol, o, lpSourceMap, si, k, refs = []) {
   };
   // atoms that may get dots, for the layout box
   const mayDot = atoms.map((a, i) => a.radicals > 0 || (o.showLonePairs === 'all' && a.lonePairs > 0) ||
-    (a.map != null && lpSourceMap && (lpSourceMap.get(a.map) || []).length > 0));
-
+    (a.map != null && lpSourceMap && (lpSourceMap.get(a.map) || []).length > 0) ||
+    !!lpLobe[i]);
   // ---- ink box ----
   const ink = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
   const g = (x, y) => { ink.x0 = Math.min(ink.x0, x); ink.x1 = Math.max(ink.x1, x); ink.y0 = Math.min(ink.y0, y); ink.y1 = Math.max(ink.y1, y); };
@@ -567,10 +758,11 @@ function speciesGeometry(mol, o, lpSourceMap, si, k, refs = []) {
     } else { g(P[i].x - 2, P[i].y - 2); g(P[i].x + 2, P[i].y + 2); }
     if (chargeAt[i]) { g(chargeAt[i].x - 6, chargeAt[i].y - 6); g(chargeAt[i].x + 6, chargeAt[i].y + 6); }
   });
+  for (const lb of fixedLobes) for (const p of lobeOutline(lb)) g(p.x, p.y);
   const box = { ...ink };
   atoms.forEach((a, i) => {
     if (!mayDot[i]) return;
-    const r = dotBase(i) + 5;
+    const r = dotBase(i) + (lpLobe[i] ? lpLobeR(i) + 2 : 5);
     box.x0 = Math.min(box.x0, P[i].x - r); box.x1 = Math.max(box.x1, P[i].x + r);
     box.y0 = Math.min(box.y0, P[i].y - r); box.y1 = Math.max(box.y1, P[i].y + r);
   });
@@ -580,17 +772,41 @@ function speciesGeometry(mol, o, lpSourceMap, si, k, refs = []) {
       r.x0 = Math.min(r.x0, d.center.x - 5); r.x1 = Math.max(r.x1, d.center.x + 5);
       r.y0 = Math.min(r.y0, d.center.y - 5); r.y1 = Math.max(r.y1, d.center.y + 5);
     }
+    for (const lb of lobes || fixedLobes) for (const p of lobeOutline(lb)) {
+      r.x0 = Math.min(r.x0, p.x); r.x1 = Math.max(r.x1, p.x); r.y0 = Math.min(r.y0, p.y); r.y1 = Math.max(r.y1, p.y);
+    }
     return r;
   };
 
   // ---- svg ----
   const trim = (i) => (labels[i] ? labels[i].r : 0);
-  const svgFn = (dx, dy) => {
+  // lone-pair lobes follow their dots, which the arrow stage places; the lobe's widest point is at the dots
+  let lobes = null;
+  const allLobes = () => {
+    if (lobes) return lobes;
     finalizeDots();
+    lobes = [...fixedLobes];
+    atoms.forEach((a, i) => {
+      if (!lpLobe[i]) return;
+      let dot = lpDots.find((dd) => dd.i === i && dd.kind === 'lp');
+      if (!dot) dot = placeDot(i, 'lp', null);
+      const off = labelReach(i, dot.dir);
+      lobes.push({ i, c: V.add(P[i], V.mul(dot.dir, off)), dir: dot.dir, len: Math.max(dotBase(i) - off, L * 0.2), r: lpLobeR(i), shaded: !lpLobe[i].inverted });
+    });
+    return lobes;
+  };
+  const svgFn = (dx, dy) => {
+    allLobes();
     const out = [];
     const T = (p) => ({ x: p.x + dx, y: p.y + dy });
     const line = (p, q, extra = '') => `<line x1="${f(p.x)}" y1="${f(p.y)}" x2="${f(q.x)}" y2="${f(q.y)}"${extra}/>`;
     out.push(`<g class="ms-species" data-state="${si}" data-species="${k}">`);
+    if (lobes.length) {
+      // behind the bonds and labels
+      out.push(`<g class="ms-orbitals" stroke="${o.color}" stroke-width="1" stroke-linejoin="round">`);
+      for (const lb of lobes) out.push(lobeSvg({ ...lb, c: T(lb.c) }, o));
+      out.push('</g>');
+    }
     out.push(`<g stroke="${o.color}" stroke-width="1.6" stroke-linecap="round">`);
     for (const b of bonds) {
       const pa = T(P[b.a]); const pb = T(P[b.b]);
@@ -663,6 +879,12 @@ function speciesGeometry(mol, o, lpSourceMap, si, k, refs = []) {
 
   const geo = {
     box, ink, inkFinal, svg: svgFn, dx: 0, dy: 0, labels, P, dotFor, commitDot, dotBase, relocateCharges,
+    // how far beyond its dots an arrow from a lone pair starts (outside the lobe when the pair has one)
+    dotGap: (i) => (lpLobe[i] ? lpLobeR(i) + 3 : 3),
+    // where an arrow pointing at atom i ends when the atom has a target lobe: just past a lobe's rounded end
+    lobeTips: (i) => fixedLobes.filter((lb) => lb.i === i && lb.target).map((lb) => ({ tip: V.add(lb.c, V.mul(lb.dir, lb.len + lb.r)), dir: lb.dir })),
+    // lobe outlines, for arrow routing (lone-pair lobes only once the dots are placed)
+    lobes: () => (lobes || fixedLobes).map((lb) => ({ atom: lb.i, poly: lobeOutline(lb) })),
     // things a curved arrow should not run through, in species coordinates
     obstacles: () => {
       const out = { bonds: [], labels: [], charges: [], vertices: [] };
@@ -680,9 +902,10 @@ function speciesGeometry(mol, o, lpSourceMap, si, k, refs = []) {
             out.labels.push({ c: { x: P[i].x + sgn * (lab.symW / 2 + lab.hW / 2), y: P[i].y + fs * 0.05 }, r: lab.hW / 2 + 2, hw: lab.hW / 2 + 1.5, hh: fs * 0.45 + 1.5, atom: i });
           }
         } else out.vertices.push({ c: P[i], atom: i });
-        if (chargeAt[i]) out.charges.push({ c: chargeAt[i], r: 6, atom: i });
+        if (chargeAt[i]) out.charges.push({ c: chargeAt[i], r: 6, atom: i, kind: 'charge' });
       });
-      for (const d of lpDots) out.charges.push({ c: d.center, r: 5, atom: d.i });
+      for (const d of lpDots) out.charges.push({ c: d.center, r: 5, atom: d.i, kind: d.kind });
+      out.lobes = geo.lobes();
       out.rings = (mol.rings || []).filter((r) => r.length >= 3 && r.length <= 8).map((r) => ({ atoms: r, poly: r.map((i) => P[i]) }));
       return out;
     },
@@ -694,6 +917,32 @@ function speciesGeometry(mol, o, lpSourceMap, si, k, refs = []) {
     },
   };
   return geo;
+}
+
+// One orbital lobe: narrow at the nucleus end `c`, widest (radius r) at distance `len` along `dir`, rounded at the end.
+function lobeSvg(lb, o) {
+  const { c, dir, len, r, shaded } = lb;
+  const n = V.perp(dir);
+  const at = (a, b) => V.add(c, V.add(V.mul(dir, a), V.mul(n, b)));
+  const p = (q) => `${f(q.x)},${f(q.y)}`;
+  const d = `M${p(c)} C${p(at(len * 0.3, r * 0.3))} ${p(at(len * 0.7, r))} ${p(at(len, r))} A${f(r)},${f(r)} 0 0 0 ${p(at(len, -r))} C${p(at(len * 0.7, -r))} ${p(at(len * 0.3, -r * 0.3))} ${p(c)} Z`;
+  const fill = shaded ? `fill="${o.orbitalColor}" fill-opacity="0.45"` : 'fill="none"';
+  return `<path class="ms-lobe" d="${d}" ${fill}/>`;
+}
+
+// The same lobe as a polygon (for layout boxes and arrow routing).
+function lobeOutline(lb) {
+  const { c, dir, len, r } = lb;
+  const n = V.perp(dir);
+  const at = (a, b) => V.add(c, V.add(V.mul(dir, a), V.mul(n, b)));
+  const bez = (P0, P1, P2, P3, u) => { const v = 1 - u; return V.add(V.add(V.mul(P0, v * v * v), V.mul(P1, 3 * v * v * u)), V.add(V.mul(P2, 3 * v * u * u), V.mul(P3, u * u * u))); };
+  const pts = [];
+  const A = [c, at(len * 0.3, r * 0.3), at(len * 0.7, r), at(len, r)];
+  for (let k = 0; k <= 8; k++) pts.push(bez(...A, k / 8));
+  for (let k = 1; k < 8; k++) { const t = (k / 8) * Math.PI; pts.push(at(len + r * Math.sin(t), r * Math.cos(t))); }
+  const B = [at(len, -r), at(len * 0.7, -r), at(len * 0.3, -r * 0.3), c];
+  for (let k = 0; k < 8; k++) pts.push(bez(...B, k / 8));
+  return pts;
 }
 
 // +1 / -1: which side the second line of a double bond goes on (in the bond's left-normal frame); 0 = centred.

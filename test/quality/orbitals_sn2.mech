@@ -1,0 +1,9 @@
+mechanism "SN2 with orbitals"
+
+[OH-:1] + [CH3:2][Br:3]
+  orbital 1 lp
+  orbital 2-3 sigma*
+  lp 1 -> 2
+  bond 2-3 -> 3
+--> "backside attack"
+[OH:1][CH3:2] + [Br-:3]

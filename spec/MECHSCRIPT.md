@@ -29,6 +29,7 @@ A mechanism is a sequence of **steps**. Each step is one line of species, then (
 | `--> "label"` | Reaction arrow; the optional label (reagents, conditions) sits above it. |
 | `<=> "label"` | Equilibrium arrow. |
 | `<->` | Resonance arrow (the next line is a resonance form, not a new step). |
+| `orbital 3 p` | Draw an orbital (see Orbitals). |
 | `# text` | Comment. |
 
 Arrow sources: `lp N` (lone pair), `rad N` (single electron), `bond N-M`. Arrow targets: an atom `N` or a bond/position between two atoms `N-M` (the bond may be new, even between two different species).
@@ -54,6 +55,34 @@ Arrow sources: `lp N` (lone pair), `rad N` (single electron), `bond N-M`. Arrow 
 - `-->` is one elementary step; use `<=>` for a reversible step (proton transfers, equilibria). Labels are optional on both.
 - Comments (`#` at the start of a line or after a space) may go anywhere. A `#` inside SMILES is a triple bond.
 - The checker checks map numbers, bonds and lone pairs, not formal-charge bookkeeping or metal valences. Draw the conventional mechanism (e.g. a lone pair on Br of FeBr4- attacking H).
+
+## Orbitals (optional)
+
+To show the orbitals involved, add `orbital` lines under a species line (like arrows, they belong to that step only). Lobe shading shows the phase.
+
+| Line | Draws |
+| --- | --- |
+| `orbital 3 p` | A p orbital on atom 3 (two lobes, drawn up and down; the top one shaded). |
+| `orbital 3 p empty` | A vacant p orbital, e.g. on a carbocation (no shading). |
+| `orbital 1 lp` | A filled hybrid lobe around a lone pair on atom 1 (the one its arrow starts from, if any). |
+| `orbital 2-3 pi` | p orbitals on both atoms of the π bond 2–3, in phase. |
+| `orbital 2-3 sigma*` | The σ* orbital of bond 2–3: a large lobe behind atom 2, a small one behind atom 3 (e.g. backside attack in SN2). |
+
+Add `inverted` to swap the shaded lobe (opposite phase, for HOMO/LUMO pictures), `small` or `large` for the lobe size (orbital coefficient), and `empty` for no shading. Example: `orbital 4 p small inverted`. Bonds named by `pi` and `sigma*` must exist in that step.
+
+The renderer keeps lobes clear of bonds, labels and charges: p orbitals stand perpendicular to the line of the π system (upright for a single atom) and tilt or slim down when bonds are in the way. An arrow pointing at an atom with a `p`, `pi` or `sigma*` orbital ends at the end of its lobe (the big lobe for `sigma*`), and an arrow from a lone pair with an `lp` lobe starts just outside it. Arrows are routed around all other lobes.
+
+```mechanism
+mechanism "SN2: lone pair into σ*"
+
+[OH-:1] + [CH3:2][Br:3]
+  orbital 1 lp
+  orbital 2-3 sigma*
+  lp 1 -> 2
+  bond 2-3 -> 3
+--> "backside attack"
+[OH:1][CH3:2] + [Br-:3]
+```
 
 ## Steering the drawing (optional)
 

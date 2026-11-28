@@ -33,6 +33,8 @@ export const COST = {
   degenerate: 300, // curve too short to arch, or arrowhead not following the curve
   cramped: 150, // the curve comes back close to itself, or its head lands next to its own tail
   snake: 150, // the curve bends one way and then the other
+  lobeHit: 70, // running through an orbital lobe
+  lobeAngle: 40, // arriving at a lobe's end from the side instead of along the lobe
   near: 45, // passing closer than CLEAR px to something the arrow is not about (full cost when touching)
 };
 const CLEAR = 8;
@@ -134,6 +136,9 @@ export function arrowEndpoints(ar, byMap, o) {
   ep.targetBoxes = [];
   if (ep.targetAtom) {
     const { sp, a } = ep.targetAtom;
+    // an atom drawn with a vacant p orbital or a sigma*: the arrow points into the lobe, ending at its rounded end
+    const tips = sp.geo.lobeTips ? sp.geo.lobeTips(a.index) : [];
+    if (tips.length) ep.lobeTips = tips.map((t) => ({ tip: { x: t.tip.x + sp.geo.dx, y: t.tip.y + sp.geo.dy }, dir: t.dir }));
     const g = sp.geo.obstacles();
     for (const l of g.labels) if (l.atom === a.index) ep.targetBoxes.push({ c: { x: l.c.x + sp.geo.dx, y: l.c.y + sp.geo.dy }, hw: l.hw, hh: l.hh });
   }
@@ -161,6 +166,16 @@ function placementSides(ep, place) {
 // Where the arrow should stop when arriving at T from direction `from`: at least endRadius out, and
 // further if needed to clear the target's label text (e.g. the "H2" of a CH2) by 3 px.
 function endPoint(ep, from) {
+  if (ep.lobeTips) {
+    // the lobe end nearest the incoming curve, 3 px out
+    let best = null;
+    for (const t of ep.lobeTips) {
+      const p = V.add(t.tip, V.mul(t.dir, 3));
+      const d = V.len(V.sub(p, from));
+      if (!best || d < best.d) best = { p, d };
+    }
+    return best.p;
+  }
   const u = V.norm(V.sub(ep.T, from));
   let d = ep.endRadius;
   const inside = (p) => ep.targetBoxes.some((b) => Math.abs(p.x - b.c.x) < b.hw + 3 && Math.abs(p.y - b.c.y) < b.hh + 3);
@@ -197,7 +212,7 @@ function buildCandidate(ep0, o, { side, scale, t, perp, along }) {
     const prefer = V.norm(V.add(V.norm(V.sub(sh.C, S)), V.mul(V.norm(V.sub(T, S)), 0.3)));
     const d = sp.geo.dotFor(i, prefer);
     dot = { ...ep.dot, angle: d.t };
-    S = V.add({ x: d.center.x + sp.geo.dx, y: d.center.y + sp.geo.dy }, V.mul(d.dir, 3));
+    S = V.add({ x: d.center.x + sp.geo.dx, y: d.center.y + sp.geo.dy }, V.mul(d.dir, sp.geo.dotGap ? sp.geo.dotGap(i) : 3));
     // keep the absolute bow when re-aiming from the dot
     const chord = V.sub(T, S);
     const clen = Math.max(V.len(chord), 1);
@@ -261,7 +276,7 @@ function buildHook(ep, o, { side, phi, scale }) {
     const dd = sp.geo.dotFor(i, V.norm(V.add(nrm, V.mul(d, 0.35))));
     dot = { ...ep.dot, angle: dd.t };
     leave = dd.dir;
-    S = V.add({ x: dd.center.x + sp.geo.dx, y: dd.center.y + sp.geo.dy }, V.mul(dd.dir, 3));
+    S = V.add({ x: dd.center.x + sp.geo.dx, y: dd.center.y + sp.geo.dy }, V.mul(dd.dir, sp.geo.dotGap ? sp.geo.dotGap(i) : 3));
   }
   const u = V.norm(V.add(V.mul(d, -Math.cos(phi)), V.mul(nrm, Math.sin(phi))));
   const E = ep.targetAtom ? endPoint(ep, V.add(T, V.mul(u, 60))) : V.add(T, V.mul(u, 5));
@@ -305,14 +320,15 @@ function finishCandidate(ep, o, c) {
     if (last && Math.sign(tt) !== last) turns++;
     last = Math.sign(tt);
   }
-  return { ...c, nrm: V.perp(V.norm(V.sub(T, S))), samples: pts, inner, length, degenerate, cramped, snake: turns > 0 };
+  // aim: the point the head is meant to reach (the target atom, or the end of the lobe it points into)
+  return { ...c, aim: ep.lobeTips ? E : T, nrm: V.perp(V.norm(V.sub(T, S))), samples: pts, inner, length, degenerate, cramped, snake: turns > 0 };
 }
 
 // ---------- obstacles of one step, in page coordinates ----------
 
 export function stepObstacles(state, units, o) {
   const fs = o.fontSize;
-  const ob = { bonds: [], labels: [], charges: [], vertices: [], rings: [], furniture: [], furnitureSegs: [] };
+  const ob = { bonds: [], labels: [], charges: [], vertices: [], rings: [], lobes: [], furniture: [], furnitureSegs: [] };
   for (const sp of state.species) {
     if (!sp.mol || !sp.geo.obstacles) continue;
     const g = sp.geo.obstacles();
@@ -321,6 +337,7 @@ export function stepObstacles(state, units, o) {
     for (const l of g.labels) ob.labels.push({ c: off(l.c), r: l.r, hw: l.hw, hh: l.hh, atom: l.atom, sp });
     for (const c of g.charges) ob.charges.push({ c: off(c.c), r: c.r, atom: c.atom, sp });
     for (const v of g.vertices) ob.vertices.push({ c: off(v.c), atom: v.atom, sp });
+    for (const lb of g.lobes || []) ob.lobes.push({ poly: lb.poly.map(off), atom: lb.atom, sp });
     for (const r of g.rings || []) ob.rings.push({ poly: r.poly.map(off), maps: r.atoms.map((i) => sp.mol.atoms[i].map), sp });
   }
   for (const u of units) {
@@ -347,6 +364,16 @@ function crossesBond(samples, b) {
   return false;
 }
 
+// Does the curve run into an orbital lobe? Its own ends sit just outside lobes (a lone pair's, a target's).
+function throughLobe(g, lb) {
+  const pts = g.samples.filter((p) => V.len(V.sub(p, g.S)) > 2 && V.len(V.sub(p, g.E)) > 2);
+  for (const p of pts) if (inPoly(p, lb.poly)) return true;
+  for (let k = 1; k < g.samples.length; k++) for (let j = 1; j < lb.poly.length; j++) {
+    if (segIntersect(g.samples[k - 1], g.samples[k], lb.poly[j - 1], lb.poly[j])) return true;
+  }
+  return false;
+}
+
 // Closest approach (px) of curve points to anything the arrow is not about.
 function clearance(pts, ep, ob) {
   const own = new Set([...ep.ar.from.atoms, ...ep.ar.to.atoms]);
@@ -357,6 +384,7 @@ function clearance(pts, ep, ob) {
     for (const b of ob.bonds) if (!mine(b.sp, b.atoms[0]) && !mine(b.sp, b.atoms[1])) d = Math.min(d, distPointSeg(p, b.a, b.b));
     for (const l of ob.labels) if (!mine(l.sp, l.atom)) d = Math.min(d, box(p, l.c, l.hw - 1.5, l.hh - 1.5));
     for (const c of ob.charges) if (!mine(c.sp, c.atom)) d = Math.min(d, V.len(V.sub(p, c.c)) - c.r + 1);
+    for (const lb of ob.lobes) if (!mine(lb.sp, lb.atom)) for (let k = 1; k < lb.poly.length; k++) d = Math.min(d, distPointSeg(p, lb.poly[k - 1], lb.poly[k]));
     for (const fz of ob.furniture) d = Math.min(d, box(p, { x: fz.c.x, y: fz.c.y - fz.r * 0.09 }, fz.r * 0.6, fz.r * 0.6));
     for (const sg of ob.furnitureSegs) d = Math.min(d, distPointSeg(p, sg.a, sg.b));
   }
@@ -379,6 +407,14 @@ function unaryCost(cand, ep, ob) {
   }
   for (const c of ob.charges) if (away.some((p) => V.len(V.sub(p, c.c)) < c.r + 2)) cost += COST.chargeHit;
   for (const v of ob.vertices) if (pts.some((p) => V.len(V.sub(p, v.c)) < 4)) cost += COST.atomGraze;
+  for (const lb of ob.lobes) if (throughLobe(cand, lb)) cost += COST.lobeHit;
+  if (ep.lobeTips) {
+    // point into the lobe along its axis
+    const tip = ep.lobeTips.reduce((a, b) => (V.len(V.sub(a.tip, cand.E)) <= V.len(V.sub(b.tip, cand.E)) ? a : b));
+    const head = V.norm(V.sub(cand.E, cand.C2));
+    const align = -V.dot(head, tip.dir);
+    if (align < 0.85) cost += COST.lobeAngle * (0.85 - align);
+  }
   for (const r of ob.rings) {
     // fine inside a ring when both ends sit on it (a pi shift around the ring); otherwise stay outside
     const allOn = [...ep.ar.from.atoms, ...ep.ar.to.atoms].every((n) => r.maps.includes(n));
@@ -499,7 +535,7 @@ export function placeArrows(state, units, byMap, o) {
 // Quality numbers for a rendered document (used by tests, the review sheet and fix-it warnings).
 // problems: one entry per arrow that still crosses something, with what it crosses.
 export function arrowReport(doc, o) {
-  const rep = { arrowCrossings: 0, bondCrossings: 0, labelHits: 0, problems: [] };
+  const rep = { arrowCrossings: 0, bondCrossings: 0, labelHits: 0, lobeHits: 0, problems: [] };
   for (const st of doc.states) {
     const issues = new Map(); // arrow -> Set of descriptions
     const note = (ar, what) => { if (!issues.has(ar)) issues.set(ar, new Set()); issues.get(ar).add(what); };
@@ -530,6 +566,12 @@ export function arrowReport(doc, o) {
         if (!away.some((p) => inLabel(p, l, slack))) continue;
         rep.labelHits++;
         note(ar, `runs through the ${a.symbol}${a.map != null ? ` (atom ${a.map})` : ''} label`);
+      }
+      for (const lb of ob.lobes) {
+        if (!throughLobe(g, lb)) continue;
+        rep.lobeHits++;
+        const a = lb.sp.mol.atoms[lb.atom];
+        note(ar, `runs through the orbital on ${a.symbol}${a.map != null ? ` (atom ${a.map})` : ''}`);
       }
     }
     for (const [ar, set] of issues) rep.problems.push({ ar, state: st, what: [...set] });

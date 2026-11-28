@@ -1,4 +1,4 @@
-// Reference mechanisms (the five from the spec, plus a radical example).
+// Reference mechanisms (the five from the spec, plus radical, resonance and orbital examples).
 export const examples = [
   {
     name: 'SN2',
@@ -115,6 +115,21 @@ C[C:1](=[O:2])[O-:3]
   bond 1-2 -> 2
 <->
 C[C:1]([O-:2])=[O:3]
+`,
+  },
+  {
+    name: 'Orbitals (SN1)',
+    code: `mechanism "SN1 with the empty p orbital"
+
+C[C:5](C)(C)[Br:2]
+  bond 5-2 -> 2
+-->
+C[C+:5](C)C + [Br-:2] + [OH2:3]
+  orbital 5 p empty
+  orbital 3 lp
+  lp 3 -> 5
+-->
+CC(C)(C)[OH2+:3] + [Br-:2]
 `,
   },
 ];

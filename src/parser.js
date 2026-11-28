@@ -3,7 +3,8 @@
 // Document shape:
 // {
 //   title: string|null, titleLine: number|null,
-//   states: [{ line, layout: [{ type: 'face'|'flip', atom, dir?, line }], species: [{ smiles, line, start, end, atoms: [{index, symbol, map}] }],
+//   states: [{ line, layout: [{ type: 'face'|'flip', atom, dir?, line }],
+//              orbitals: [{ line, type: 'p'|'lp'|'pi'|'sigma*', atoms: [a] | [a, b], empty?, inverted?, size?: 'small'|'large' }], species: [{ smiles, line, start, end, atoms: [{index, symbol, map}] }],
 //              arrows: [{ line, kind: 'full'|'fishhook', from: Ref, to: Ref, place: {side?, size?}|null, text }] }],
 //   transitions: [{ line, type: 'forward'|'equilibrium'|'resonance', label: string|null, rowBreak?: true }],
 //   errors: [{ line, message }], warnings: [{ line, message }]
@@ -18,6 +19,8 @@ const SIDE_WORDS = ['above', 'below', 'left', 'right'];
 const FACE_RE = /^face\s+(\d+)\s+(right|left|up|down)$/;
 const FLIP_RE = /^flip\s+(\d+)$/;
 const SIZE_WORDS = ['tight', 'wide'];
+const ORBITAL_RE = /^orbital\s+(\d+(?:\s*-\s*\d+)?)\s+(pi|p|lp|sigma\*|σ\*)(?=\s|$)(.*)$/;
+const ORBITAL_HELP = 'orbital lines are "orbital 3 p", "orbital 3 lp", "orbital 2-3 pi" or "orbital 2-3 sigma*", optionally followed by empty, inverted, small or large';
 const TITLE_RE = /^mechanism\s+"((?:[^"\\]|\\.)*)"\s*$/;
 
 const ORGANIC = ['Cl', 'Br', 'B', 'C', 'N', 'O', 'P', 'S', 'F', 'I', 'b', 'c', 'n', 'o', 'p', 's'];
@@ -131,6 +134,27 @@ export function parse(text) {
       else err(lineNo, 'orientation lines are "face 3 right" (right, left, up or down) and "flip 3"; the number is an atom of the molecule to turn');
       return;
     }
+    if (/^orbital\b/.test(line)) {
+      if (!current) { err(lineNo, '"orbital" must come after a line of species (it draws an orbital on an atom of that step)'); return; }
+      if (!(m = line.match(ORBITAL_RE))) { err(lineNo, ORBITAL_HELP); return; }
+      const atoms = m[1].split('-').map((x) => Number(x.trim()));
+      const type = m[2] === 'σ*' ? 'sigma*' : m[2];
+      const two = type === 'pi' || type === 'sigma*';
+      if (two && atoms.length !== 2) { err(lineNo, `a ${type} orbital belongs to a bond: write two atoms, e.g. "orbital 2-3 ${type}"`); return; }
+      if (!two && atoms.length !== 1) { err(lineNo, `a ${type} orbital sits on one atom, e.g. "orbital 3 ${type}"; for a bond use "pi" or "sigma*"`); return; }
+      if (two && atoms[0] === atoms[1]) { err(lineNo, `bond ${atoms[0]}-${atoms[1]} joins an atom to itself`); return; }
+      const orb = { line: lineNo, type, atoms };
+      for (const word of m[3].trim().split(/\s+/).filter(Boolean)) {
+        if (word === 'empty') {
+          if (type === 'lp') { err(lineNo, 'a lone-pair orbital ("lp") is never empty; use "orbital N p empty" for a vacant p orbital'); return; }
+          orb.empty = true;
+        } else if (word === 'inverted') orb.inverted = true;
+        else if (word === 'small' || word === 'large') orb.size = word;
+        else { err(lineNo, `unknown orbital option "${word}"; options are empty, inverted, small, large`); return; }
+      }
+      current.orbitals.push(orb);
+      return;
+    }
     if ((m = line.match(TRANSITION_RE))) {
       if (!current) { err(lineNo, 'a reaction arrow needs species on a line before it'); return; }
       if (pendingTransition) { err(lineNo, 'two reaction arrows in a row; put the species of the intermediate step between them'); return; }
@@ -186,7 +210,7 @@ export function parse(text) {
       if (error) err(lineNo, error);
       sp.atoms = atoms;
     }
-    current = { line: lineNo, species, arrows: [], layout: [] };
+    current = { line: lineNo, species, arrows: [], layout: [], orbitals: [] };
     if (pendingTransition) { doc.transitions.push(pendingTransition); pendingTransition = null; }
     doc.states.push(current);
   });
@@ -220,6 +244,11 @@ function checkMaps(doc) {
     }
     for (const lay of state.layout || []) {
       if (!inState.has(lay.atom)) doc.errors.push({ line: lay.line, message: `"${lay.type}" names atom ${lay.atom}, which does not exist in this step; use the map number of an atom in the molecule to turn` });
+    }
+    for (const orb of state.orbitals || []) {
+      for (const n of orb.atoms) {
+        if (!inState.has(n)) doc.errors.push({ line: orb.line, message: `orbital names atom ${n}, which does not exist in this step; give the atom a map number like [C:${n}]` });
+      }
     }
     for (const ar of state.arrows) {
       const refs = [...ar.from.atoms, ...ar.to.atoms];

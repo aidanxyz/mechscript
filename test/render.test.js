@@ -126,3 +126,34 @@ test('curved arrows never bend back to touch themselves or turn into S shapes (a
     }
   }
 });
+
+test('orbitals: lobes are drawn, shaded by phase, and bonds are checked', () => {
+  const r = ms.toSVG('[OH-:1] + [CH3:2][Br:3]\n  orbital 1 lp\n  orbital 2-3 sigma*\n  lp 1 -> 2\n  bond 2-3 -> 3\n-->\n[OH:1][CH3:2] + [Br-:3]');
+  assert.deepEqual(r.errors, []);
+  assert.equal((r.svg.match(/class="ms-lobe"/g) || []).length, 3);
+  assert.ok(!/NaN|Infinity/.test(r.svg));
+  const p = ms.toSVG('[CH3+:1]\n  orbital 1 p empty');
+  assert.equal((p.svg.match(/class="ms-lobe"/g) || []).length, 2);
+  assert.ok(!/fill-opacity/.test(p.svg.match(/<g class="ms-orbitals".*?<\/g>/)[0]), 'an empty orbital is not shaded');
+  const pi = ms.toSVG('[CH2:1]=[CH2:2]\n  orbital 1-2 pi');
+  assert.equal((pi.svg.match(/class="ms-lobe"/g) || []).length, 4);
+  assert.match(ms.check('[OH-:1] + [CH3:2][Br:3]\n  orbital 1-2 sigma*').errors[0].message, /no bond between atoms 1 and 2/);
+});
+
+test('orbitals: arrows end at the lobe they point into and never run through a lobe (orbital fixtures)', () => {
+  const files = readdirSync('test/quality').filter((f) => f.startsWith('orbitals_')).map((f) => readFileSync(`test/quality/${f}`, 'utf8'));
+  files.push(examples.find((e) => e.name.startsWith('Orbitals')).code);
+  for (const code of files) {
+    const r = ms.toSVG(code);
+    assert.deepEqual(r.errors, []);
+    assert.equal(r.report.lobeHits, 0, code.split('\n')[0]);
+  }
+  // SN1 capture: the water's arrow ends just past the end of a lobe of the empty p orbital, not at the atom
+  const r = ms.toSVG(examples.find((e) => e.name.startsWith('Orbitals')).code);
+  const ar = r.doc.states[1].arrows[0];
+  const sp = r.doc.states[1].species[0];
+  const c = sp.mol.atoms.findIndex((a) => a.map === 5);
+  const tips = sp.geo.lobeTips(c).map((t) => ({ x: t.tip.x + sp.geo.dx, y: t.tip.y + sp.geo.dy }));
+  assert.equal(tips.length, 2);
+  assert.ok(Math.min(...tips.map((t) => Math.hypot(t.x - ar.geo.E.x, t.y - ar.geo.E.y))) < 4, 'arrow ends at a lobe tip');
+});

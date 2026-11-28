@@ -23,6 +23,7 @@
 //             at its own atoms, a charge, a "+" sign, a reaction arrow (px)          < 6
 //   loop      an arrow coming back close to itself (px between far-apart parts of one curve) < 6
 //   snake     an arrow that bends one way, then the other (S shape)               > 0
+//   lobe      closest approach of an orbital lobe to a bond, label, charge or another atom's lobe (px) < 1.5
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import initRDKit from '@rdkit/rdkit';
 import { createMechScript } from '../src/index.js';
@@ -47,6 +48,7 @@ export const LIMITS = {
   clearance: { min: 6, unit: 'px', label: 'arrow skims something' },
   loop: { min: 6, unit: 'px', label: 'arrow touches itself' },
   snake: { max: 0, unit: '', label: 'S-shaped arrow' },
+  lobe: { min: 1.5, unit: 'px', label: 'orbital touches something' },
 };
 const bad = (k, v) => v != null && (LIMITS[k].max != null ? v > LIMITS[k].max + 1e-9 : v < LIMITS[k].min - 1e-9);
 
@@ -131,7 +133,7 @@ function rigidFit(A, B) {
 // ---------- measuring one rendered mechanism ----------
 export function measure(res, L) {
   const doc = res.doc;
-  const m = { ring: 0, bondLen: 0, angle: 0, clash: null, gap: null, drift: 0, turn: 0, crossings: 0, detour: 0, miss: 0, tangle: null, clearance: null, loop: null, snake: 0 };
+  const m = { ring: 0, bondLen: 0, angle: 0, clash: null, gap: null, drift: 0, turn: 0, crossings: 0, detour: 0, miss: 0, tangle: null, clearance: null, loop: null, snake: 0, lobe: null };
   const units = res.units || [];
   const issues = []; // { metric, value, at: {x,y} | null, path?: [{x,y}], note }
   const worst = (k, v, at, note, path) => {
@@ -284,7 +286,7 @@ export function measure(res, L) {
       const chord = len(sub(g.E, g.S));
       worst('detour', g.length / Math.max(chord, L * 0.5), g.samples[Math.floor(g.samples.length / 2)], `line ${ar.line}: ${ar.text?.trim() ?? ''}`, g.samples);
       // target: the atom (or bond midpoint) the arrow is about; head should stop just outside its label
-      worst('miss', len(sub(g.E, g.T)) / L, g.E, `line ${ar.line}: ${ar.text?.trim() ?? ''}`, g.samples);
+      worst('miss', len(sub(g.E, g.aim || g.T)) / L, g.E, `line ${ar.line}: ${ar.text?.trim() ?? ''}`, g.samples);
     }
     // what each arrow passes close to (inner part only: away from where it leaves and arrives)
     const fsz = 15;
@@ -297,6 +299,23 @@ export function measure(res, L) {
       for (const b of ob.bonds) { const a = off(b.a); const c = off(b.b); things.push({ maps: [mapOf(b.atoms[0]), mapOf(b.atoms[1])], d: (p) => distSeg(p, a, c), what: `${sp.mol.atoms[b.atoms[0]].symbol}–${sp.mol.atoms[b.atoms[1]].symbol} bond` }); }
       for (const l of ob.labels) { const c = off(l.c); things.push({ maps: [mapOf(l.atom)], d: (p) => boxDist(p, c, l.hw - 1.5, l.hh - 1.5), what: `${sp.mol.atoms[l.atom].symbol} label` }); }
       for (const ch of ob.charges) { const c = off(ch.c); things.push({ maps: [mapOf(ch.atom)], d: (p) => Math.max(0, len(sub(p, c)) - ch.r + 1), what: 'charge or dots' }); }
+      for (const lb of ob.lobes || []) { const poly = lb.poly.map(off); things.push({ maps: [mapOf(lb.atom)], d: (p) => Math.min(...poly.slice(1).map((q, k) => distSeg(p, poly[k], q))), what: 'orbital lobe' }); }
+      // orbital lobes against the molecule's own drawing (the narrow end at the nucleus may touch its own bonds)
+      const lobes = ob.lobes || [];
+      lobes.forEach((lb, li) => {
+        const neck = lb.poly[0];
+        const nucleus = sp.geo.P[lb.atom];
+        const pts = lb.poly.filter((p) => len(sub(p, neck)) > 5 && len(sub(p, nucleus)) > 8);
+        let best = Infinity; let at = null; let what = '';
+        const take = (d, p, w) => { if (d < best) { best = d; at = off(p); what = w; } };
+        for (const p of pts) {
+          for (const b of ob.bonds) take(distSeg(p, b.a, b.b), p, 'bond');
+          for (const l of ob.labels) take(boxDist(p, l.c, l.hw - 1.5, l.hh - 1.5), p, `${sp.mol.atoms[l.atom].symbol} label`);
+          for (const ch of ob.charges) if (!(ch.kind !== 'charge' && ch.atom === lb.atom)) take(Math.max(0, len(sub(p, ch.c)) - ch.r + 1), p, ch.kind === 'charge' ? 'charge' : 'electron dots');
+          lobes.forEach((o2, lj) => { if (lj !== li && o2.atom !== lb.atom) take(Math.min(...o2.poly.slice(1).map((q, k) => distSeg(p, o2.poly[k], q))), p, 'another lobe'); });
+        }
+        if (isFinite(best)) worst('lobe', best, at, `step ${si + 1}: orbital on ${sp.mol.atoms[lb.atom].symbol}${mapOf(lb.atom) != null ? ` (atom ${mapOf(lb.atom)})` : ''} — ${best.toFixed(1)} px from a ${what}`, lb.poly.map(off));
+      });
     }
     const row = units.filter((u) => u.kind === 'species' && u.si === si);
     const rowMid = row[0]?.mid;
@@ -331,7 +350,7 @@ export function measure(res, L) {
   });
 
   const r = res.report;
-  m.crossings = r.arrowCrossings + r.bondCrossings + r.labelHits;
+  m.crossings = r.arrowCrossings + r.bondCrossings + r.labelHits + (r.lobeHits || 0);
   for (const p of r.problems) {
     const g = p.ar.geo;
     issues.push({ metric: 'crossings', value: 1, at: g ? g.samples[Math.floor(g.samples.length / 2)] : null, path: g?.samples, note: `line ${p.ar.line}: ${p.what.join(', ')}` });

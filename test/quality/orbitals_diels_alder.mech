@@ -1,0 +1,9 @@
+mechanism "Diels-Alder frontier orbitals"
+
+[CH2:1]=[CH:2][CH:3]=[CH2:4] + [CH2:5]=[CH2:6]
+  orbital 1 p
+  orbital 2 p small
+  orbital 3 p small inverted
+  orbital 4 p inverted
+  orbital 5 p
+  orbital 6 p inverted

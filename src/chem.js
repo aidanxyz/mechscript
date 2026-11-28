@@ -337,6 +337,13 @@ export function analyse(RDKit, doc) {
         doc.warnings.push({ line: ar.line, message: 'arrow starts and ends on the same bond' });
       }
     }
+    for (const orb of state.orbitals || []) {
+      if (orb.atoms.length !== 2 || orb.atoms.some((n) => !byMap.has(n))) continue;
+      const [p, q] = orb.atoms.map((n) => byMap.get(n));
+      if (p.sp !== q.sp || !findBond(p.sp.mol, p.atom.index, q.atom.index)) {
+        doc.errors.push({ line: orb.line, message: `there is no bond between atoms ${orb.atoms[0]} and ${orb.atoms[1]} in this step, so it has no ${orb.type} orbital` });
+      }
+    }
     void si;
   }
   reactionLayout(RDKit, doc);

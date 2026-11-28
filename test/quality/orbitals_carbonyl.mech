@@ -1,0 +1,8 @@
+mechanism "Hydride into the C=O pi*"
+
+[BH3-:1][H:2] + C[C:3](C)=[O:4]
+  orbital 3-4 pi
+  bond 1-2 -> 2-3
+  bond 3-4 -> 4
+-->
+[BH3:1] + C[C:3](C)([H:2])[O-:4]
